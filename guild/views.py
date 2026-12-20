@@ -341,7 +341,8 @@ def loot(request):
             | Q(toon_type__icontains=search_query)
         )
 
-    records = records[:250]
+    records = records.order_by("-awarded_at", "-pk")
+    records = Paginator(records, 100).get_page(request.GET.get("page"))
 
     return render(
         request,
@@ -364,7 +365,11 @@ def attendance(request):
             | Q(raid_event__zone__icontains=search_query)
         )
 
-    records = records[:250]
+    records = records.order_by(
+        "-raid_event__start_at",
+        "member__character_name",
+    )
+    records = Paginator(records, 100).get_page(request.GET.get("page"))
 
     return render(
         request,
@@ -593,8 +598,25 @@ def member_summary(request, member_id):
     # There may be multiple rows for a single raid,
     # but they DO NOT increase attendance_count.
     # -------------------------------------------------
+    # All-time history: the 90-day window above is only for the
+    # attendance calculation, not for what is displayed.
+    history_base = (
+        RaidAttendance.objects
+        .filter(
+            member_id__in=credited_member_ids,
+            attended=True,
+        )
+    )
+
+    lifetime_attendance_count = (
+        history_base
+        .values("raid_event_id")
+        .distinct()
+        .count()
+    )
+
     attended_raids = (
-        attendance_base
+        history_base
         .select_related(
             "raid_event",
             "member",
@@ -640,9 +662,13 @@ def member_summary(request, member_id):
         "loot_records":
             loot_records,
 
-        # UNIQUE raid count
+        # UNIQUE raid count (90-day window)
         "attendance_count":
             attendance_count,
+
+        # UNIQUE raid count (all time)
+        "lifetime_attendance_count":
+            lifetime_attendance_count,
 
         "loot_count":
             loot_records.count(),

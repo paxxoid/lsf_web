@@ -56,7 +56,7 @@
             </div>
 
             <div class="member-stat">
-                <span class="stat-label">Raids Attended</span>
+                <span class="stat-label">Raids Attended (90 Days)</span>
                 <span class="stat-value">
                      {{ attendance_count }} of {{ total_raid_events }}   /  {{ attendance_percentage|floatformat:2 }}%
                 </span>
@@ -125,7 +125,7 @@
         <div class="section-heading">
             <h2>Attended Raids</h2>
             <span class="record-count">
-                {{ attendance_count }}
+                {{ lifetime_attendance_count }}
             </span>
         </div>
 
@@ -140,7 +140,7 @@
                         <th>Late</th>
                         <th>Notes</th>
                         <th>Raid Minutes</th>
-                        <th>90-Day Attendance %</th>
+                        <th>Attendance %</th>
                     </tr>
                 </thead>
 
@@ -177,7 +177,7 @@
                             <td><center>{{ attendance.attendance_percent|floatformat:2 }}%</center></td>
                     {% empty %}
                         <tr>
-                            <td colspan="5" class="empty-table-cell">
+                            <td colspan="8" class="empty-table-cell">
                                 No attended raids were found for this member.
                             </td>
                         </tr>

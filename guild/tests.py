@@ -155,3 +155,32 @@ class BulkAttendanceAdminTests(TestCase):
             reverse("admin:guild_guildmember_change", args=[self.alice.pk])
         )
         self.assertContains(response, f"{self.url}?ids={self.alice.pk}")
+
+
+class HistoryVisibilityTests(TestCase):
+    def setUp(self):
+        self.alice = GuildMember.objects.create(character_name="Alice", class_name="cleric")
+        self.old_raid = _raid("Ancient Raid", days_ago=200)
+        self.recent_raid = _raid("Recent Raid", days_ago=5)
+        bulk_mark_attended([self.alice], [self.old_raid, self.recent_raid])
+
+    def test_member_history_shows_old_raids_but_stats_stay_90_days(self):
+        response = self.client.get(reverse("guild:member_summary", args=[self.alice.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Ancient Raid")
+        self.assertContains(response, "Recent Raid")
+        self.assertEqual(response.context["attendance_count"], 1)
+        self.assertEqual(response.context["lifetime_attendance_count"], 2)
+
+    def test_attendance_page_newest_first_and_paginated(self):
+        bob = GuildMember.objects.create(character_name="Bob", class_name="warrior")
+        raids = [_raid(f"Filler {i}", days_ago=300 + i) for i in range(110)]
+        bulk_mark_attended([bob], raids)
+
+        response = self.client.get(reverse("guild:attendance"))
+        page = response.context["records"]
+        self.assertEqual(page.paginator.count, 112)
+        self.assertEqual(page[0].raid_event, self.recent_raid)
+
+        response = self.client.get(reverse("guild:attendance") + "?page=2")
+        self.assertEqual(len(response.context["records"]), 12)
