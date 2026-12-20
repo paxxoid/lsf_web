@@ -227,3 +227,12 @@ class BulkRemoveAttendanceTests(TestCase):
 
         response = self.client.get(f"{self.url}?ids={self.alice.pk}&mode=remove")
         self.assertEqual(response.context["form"].initial["mode"], "remove")
+
+    def test_page_provides_member_raid_map(self):
+        response = self.client.get(f"{self.url}?ids={self.alice.pk}&mode=remove")
+        member_raids = response.context["member_raids"]
+        self.assertCountEqual(
+            member_raids[str(self.alice.pk)],
+            [str(self.raid1.pk), str(self.raid2.pk)],
+        )
+        self.assertContains(response, 'id="member-raids-data"')

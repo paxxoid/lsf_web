@@ -249,11 +249,20 @@ class GuildMemberAdmin(admin.ModelAdmin):
                 initial={"members": ids, "mode": mode, "overwrite_existing": True}
             )
 
+        # member id -> ids of raids they have an attendance record for.
+        # Used by the page to narrow the raid list in "Remove" mode.
+        member_raids = {}
+        for member_id, raid_id in RaidAttendance.objects.values_list(
+            "member_id", "raid_event_id"
+        ):
+            member_raids.setdefault(str(member_id), []).append(str(raid_id))
+
         context = {
             **self.admin_site.each_context(request),
             "opts": self.model._meta,
             "title": "Add / remove members from raids",
             "form": form,
+            "member_raids": member_raids,
             "media": self.media + form.media,
         }
         return render(

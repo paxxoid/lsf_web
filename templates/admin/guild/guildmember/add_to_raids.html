@@ -56,6 +56,8 @@
       {% endfor %}
     </fieldset>
 
+    <p id="remove-mode-hint" class="help" hidden></p>
+
     <div class="submit-row">
       <input type="submit" class="default" id="bulk-raid-submit" value="Add attendance">
       <a href="{% url opts|admin_urlname:'changelist' %}" class="closelink">Cancel</a>
@@ -63,15 +65,83 @@
   </form>
 </div>
 
+{{ member_raids|json_script:"member-raids-data" }}
 <script>
   (function () {
     const form = document.getElementById("bulk-raid-form");
     const submit = document.getElementById("bulk-raid-submit");
     const overwriteRow = form.querySelector(".field-overwrite_existing");
+    const memberRaids = JSON.parse(
+      document.getElementById("member-raids-data").textContent
+    );
+
+    const RAIDS_FROM = "id_raids_from";
+    const MEMBERS_TO = "id_members_to";
 
     function mode() {
       const checked = form.querySelector('input[name="mode"]:checked');
       return checked ? checked.value : "add";
+    }
+
+    function chosenMemberIds() {
+      const cache = (window.SelectBox && SelectBox.cache[MEMBERS_TO]) || [];
+      return cache.map(function (node) { return node.value; });
+    }
+
+    // Raid ids any chosen member has an attendance record for.
+    function allowedRaidIds() {
+      const allowed = new Set();
+      chosenMemberIds().forEach(function (id) {
+        (memberRaids[id] || []).forEach(function (raidId) { allowed.add(raidId); });
+      });
+      return allowed;
+    }
+
+    function installRaidFilter() {
+      if (!window.SelectBox || SelectBox._raidFilterInstalled) return;
+      SelectBox._raidFilterInstalled = true;
+
+      // After the widget redraws the available-raids box, drop raids the
+      // chosen members never attended (Remove mode only). The widget's own
+      // cache is untouched, so switching back to Add restores everything.
+      const originalRedisplay = SelectBox.redisplay;
+      SelectBox.redisplay = function (id) {
+        originalRedisplay.apply(this, arguments);
+        if (id !== RAIDS_FROM || mode() !== "remove") return;
+        const allowed = allowedRaidIds();
+        const box = document.getElementById(RAIDS_FROM);
+        Array.from(box.options).forEach(function (option) {
+          if (!allowed.has(option.value)) option.remove();
+        });
+      };
+
+      // Re-filter the raids whenever the chosen members change.
+      ["move", "move_all"].forEach(function (name) {
+        const original = SelectBox[name];
+        SelectBox[name] = function (from, to) {
+          original.apply(this, arguments);
+          if (from.indexOf("id_members_") === 0) refreshRaids();
+        };
+      });
+    }
+
+    function refreshRaids() {
+      if (!window.SelectBox || !SelectBox.cache[RAIDS_FROM]) return;
+      const filterInput = document.getElementById("id_raids_input");
+      SelectBox.filter(RAIDS_FROM, filterInput ? filterInput.value : "");
+
+      const hint = document.getElementById("remove-mode-hint");
+      if (mode() !== "remove") {
+        hint.hidden = true;
+      } else if (chosenMemberIds().length === 0) {
+        hint.hidden = false;
+        hint.textContent = "Choose one or more members to see the raids they have attendance for.";
+      } else {
+        hint.hidden = false;
+        hint.textContent =
+          "Showing only raids the chosen member(s) have attendance for (" +
+          allowedRaidIds().size + " raid(s)).";
+      }
     }
 
     function update() {
@@ -79,6 +149,7 @@
       submit.value = removing ? "Remove attendance" : "Add attendance";
       submit.classList.toggle("remove-mode", removing);
       if (overwriteRow) overwriteRow.style.display = removing ? "none" : "";
+      refreshRaids();
     }
 
     form.querySelectorAll('input[name="mode"]').forEach(function (el) {
@@ -96,7 +167,11 @@
       if (!ok) event.preventDefault();
     });
 
-    update();
+    // The two-box widgets are built on window "load", so hook in after that.
+    window.addEventListener("load", function () {
+      installRaidFilter();
+      update();
+    });
   })();
 </script>
 {% endblock %}
