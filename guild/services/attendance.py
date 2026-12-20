@@ -241,3 +241,114 @@ def get_attendance_summary(days=90, now=None):
             total_raid_minutes_available,
         "players": dict(players),
     }
+
+def bulk_mark_attended(members, raid_events, overwrite_existing=True, note=""):
+    """
+    Mark every member in `members` as attended (100%) for every raid in
+    `raid_events`.
+
+    For each member/raid pair:
+        - arrival_time  = raid start
+        - leave_time    = raid end
+        - total_raid_minutes = the longest total already recorded for the
+          raid (so the raid's "available minutes" in the summary is not
+          inflated), falling back to the scheduled raid duration.
+        - attendance_percent = 100
+
+    Existing records are updated when `overwrite_existing` is True,
+    otherwise they are left untouched.
+
+    Returns a dict with created / updated / skipped counts.
+    """
+    from django.db import transaction
+
+    from ..models import GuildMember
+
+    members = list(members)
+    raid_events = list(raid_events)
+
+    if not members or not raid_events:
+        return {"created": 0, "updated": 0, "skipped": 0}
+
+    raid_ids = [raid.pk for raid in raid_events]
+    member_ids = [member.pk for member in members]
+
+    recorded_max_minutes = {
+        row["raid_event_id"]: row["max_minutes"]
+        for row in (
+            RaidAttendance.objects
+            .filter(raid_event_id__in=raid_ids)
+            .values("raid_event_id")
+            .annotate(max_minutes=Max("total_raid_minutes"))
+        )
+    }
+
+    existing = {
+        (record.member_id, record.raid_event_id): record
+        for record in RaidAttendance.objects.filter(
+            raid_event_id__in=raid_ids,
+            member_id__in=member_ids,
+        )
+    }
+
+    to_create = []
+    to_update = []
+    skipped = 0
+
+    for raid in raid_events:
+        minutes = recorded_max_minutes.get(raid.pk)
+        if not minutes:
+            minutes = max(
+                int((raid.end_at - raid.start_at).total_seconds() // 60),
+                0,
+            )
+
+        for member in members:
+            record = existing.get((member.pk, raid.pk))
+
+            if record is None:
+                to_create.append(
+                    RaidAttendance(
+                        raid_event=raid,
+                        member=member,
+                        attended=True,
+                        arrival_time=raid.start_at,
+                        leave_time=raid.end_at,
+                        total_raid_minutes=minutes,
+                        attendance_percent=100.0,
+                        notes=note,
+                    )
+                )
+            elif overwrite_existing:
+                record.attended = True
+                record.arrival_time = raid.start_at
+                record.leave_time = raid.end_at
+                record.total_raid_minutes = minutes
+                record.attendance_percent = 100.0
+                to_update.append(record)
+            else:
+                skipped += 1
+
+    with transaction.atomic():
+        RaidAttendance.objects.bulk_create(to_create)
+        RaidAttendance.objects.bulk_update(
+            to_update,
+            [
+                "attended",
+                "arrival_time",
+                "leave_time",
+                "total_raid_minutes",
+                "attendance_percent",
+            ],
+        )
+
+        # bulk_* skips RaidAttendance.save(), so refresh the cached
+        # last_raid_attended once per member here instead.
+        for member in GuildMember.objects.filter(pk__in=member_ids):
+            member.update_last_raid_attended()
+
+    return {
+        "created": len(to_create),
+        "updated": len(to_update),
+        "skipped": skipped,
+    }

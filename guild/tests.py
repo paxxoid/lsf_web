@@ -44,3 +44,114 @@ class RaidEventDisplayTests(TestCase):
         )
 
         self.assertEqual(str(raid), "Rathe Council — 2026-11-18")
+
+
+from django.contrib.auth import get_user_model
+from django.urls import reverse
+
+from guild.models import GuildMember, RaidAttendance
+from guild.services.attendance import bulk_mark_attended
+
+
+def _raid(title, days_ago, hours=3):
+    start = timezone.now() - timedelta(days=days_ago)
+    return RaidEvent.objects.create(
+        title=title,
+        start_at=start,
+        end_at=start + timedelta(hours=hours),
+        status=RaidEvent.Status.COMPLETED,
+    )
+
+
+class BulkMarkAttendedTests(TestCase):
+    def setUp(self):
+        self.alice = GuildMember.objects.create(character_name="Alice", class_name="cleric")
+        self.bob = GuildMember.objects.create(character_name="Bob", class_name="warrior")
+        self.raid1 = _raid("Naggy", days_ago=3)
+        self.raid2 = _raid("Vox", days_ago=1, hours=2)
+
+    def test_creates_full_attendance_for_every_pair(self):
+        result = bulk_mark_attended([self.alice, self.bob], [self.raid1, self.raid2])
+
+        self.assertEqual(result, {"created": 4, "updated": 0, "skipped": 0})
+        records = RaidAttendance.objects.all()
+        self.assertEqual(records.count(), 4)
+        for record in records:
+            self.assertTrue(record.attended)
+            self.assertEqual(record.attendance_percent, 100.0)
+            self.assertEqual(record.arrival_time, record.raid_event.start_at)
+            self.assertEqual(record.leave_time, record.raid_event.end_at)
+        self.assertEqual(
+            RaidAttendance.objects.get(member=self.alice, raid_event=self.raid1).total_raid_minutes,
+            180,
+        )
+
+        self.alice.refresh_from_db()
+        self.assertEqual(self.alice.last_raid_attended, self.raid2.start_at)
+
+    def test_uses_recorded_raid_minutes_when_present(self):
+        RaidAttendance.objects.create(
+            raid_event=self.raid1, member=self.bob, attended=True,
+            total_raid_minutes=150, attendance_percent=80.0,
+        )
+
+        bulk_mark_attended([self.alice], [self.raid1])
+
+        record = RaidAttendance.objects.get(member=self.alice, raid_event=self.raid1)
+        self.assertEqual(record.total_raid_minutes, 150)
+
+    def test_existing_records_overwritten_or_skipped(self):
+        RaidAttendance.objects.create(
+            raid_event=self.raid1, member=self.alice, attended=False,
+            attendance_percent=20.0,
+        )
+
+        result = bulk_mark_attended([self.alice], [self.raid1], overwrite_existing=False)
+        self.assertEqual(result, {"created": 0, "updated": 0, "skipped": 1})
+        self.assertFalse(RaidAttendance.objects.get().attended)
+
+        result = bulk_mark_attended([self.alice], [self.raid1])
+        self.assertEqual(result, {"created": 0, "updated": 1, "skipped": 0})
+        record = RaidAttendance.objects.get()
+        self.assertTrue(record.attended)
+        self.assertEqual(record.attendance_percent, 100.0)
+
+
+class BulkAttendanceAdminTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser("admin", "admin@example.com", "pw")
+        self.client.force_login(self.user)
+        self.alice = GuildMember.objects.create(character_name="Alice", class_name="cleric")
+        self.raid1 = _raid("Naggy", days_ago=3)
+        self.raid2 = _raid("Vox", days_ago=1)
+        self.url = reverse("admin:guild_guildmember_add_to_raids")
+
+    def test_page_preselects_members_from_ids(self):
+        response = self.client.get(f"{self.url}?ids={self.alice.pk}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["form"].initial["members"], [str(self.alice.pk)])
+
+    def test_action_redirects_to_page(self):
+        response = self.client.post(
+            reverse("admin:guild_guildmember_changelist"),
+            {"action": "add_to_raids_action", "_selected_action": [self.alice.pk]},
+        )
+        self.assertRedirects(response, f"{self.url}?ids={self.alice.pk}", fetch_redirect_response=False)
+
+    def test_post_creates_attendance(self):
+        response = self.client.post(self.url, {
+            "members": [self.alice.pk],
+            "raids": [self.raid1.pk, self.raid2.pk],
+            "overwrite_existing": "on",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            RaidAttendance.objects.filter(member=self.alice, attended=True, attendance_percent=100.0).count(),
+            2,
+        )
+
+    def test_change_form_has_button(self):
+        response = self.client.get(
+            reverse("admin:guild_guildmember_change", args=[self.alice.pk])
+        )
+        self.assertContains(response, f"{self.url}?ids={self.alice.pk}")

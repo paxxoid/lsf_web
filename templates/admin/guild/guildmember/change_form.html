@@ -1,0 +1,10 @@
+{% extends "admin/change_form.html" %}
+
+{% block object-tools-items %}
+  {% if original.pk %}
+    <li>
+      <a href="{% url 'admin:guild_guildmember_add_to_raids' %}?ids={{ original.pk }}">Add to raids</a>
+    </li>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

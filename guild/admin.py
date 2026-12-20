@@ -2,6 +2,11 @@ import hashlib
 import secrets
 from django.contrib import admin, messages
 from django.contrib.admin.widgets import FilteredSelectMultiple
+from django.core.exceptions import PermissionDenied
+from django.http import HttpResponseRedirect
+from django.shortcuts import render
+from django.urls import path, reverse
+from django.utils import timezone
 from django.utils.html import format_html
 from django import forms
 
@@ -100,11 +105,114 @@ class RaidEventAdmin(admin.ModelAdmin):
     date_hierarchy = "start_at"
 
 
+class RaidChoiceField(forms.ModelMultipleChoiceField):
+    def label_from_instance(self, obj):
+        local_start = timezone.localtime(obj.start_at)
+        label = f"{local_start:%Y-%m-%d %H:%M} — {obj.title}"
+        if obj.zone:
+            label += f" ({obj.zone})"
+        if obj.status != RaidEvent.Status.COMPLETED:
+            label += f" [{obj.get_status_display()}]"
+        return label
+
+
+class BulkRaidAttendanceForm(forms.Form):
+    members = forms.ModelMultipleChoiceField(
+        queryset=GuildMember.objects.all(),
+        widget=FilteredSelectMultiple("members", is_stacked=False),
+        help_text="Characters to mark as attended.",
+    )
+    raids = RaidChoiceField(
+        queryset=RaidEvent.objects.order_by("-start_at"),
+        widget=FilteredSelectMultiple("raids", is_stacked=False),
+        help_text=(
+            "Each selected member is recorded as attended at 100% "
+            "(arrived at raid start, left at raid end) for every "
+            "selected raid."
+        ),
+    )
+    overwrite_existing = forms.BooleanField(
+        required=False,
+        initial=True,
+        label="Overwrite existing attendance",
+        help_text=(
+            "If a member already has a record for a selected raid, set it "
+            "to attended at 100%. Untick to leave existing records alone."
+        ),
+    )
+
+
 @admin.register(GuildMember)
 class GuildMemberAdmin(admin.ModelAdmin):
     list_display = ("character_name", "class_name", "level", "rank", "character_type", "active")
     list_filter = ("active", "rank", "class_name", "character_type", "raider")
     search_fields = ("character_name", "race", "bio")
+    actions = ("add_to_raids_action",)
+
+    def get_urls(self):
+        custom = [
+            path(
+                "add-to-raids/",
+                self.admin_site.admin_view(self.add_to_raids_view),
+                name="guild_guildmember_add_to_raids",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    @admin.action(description="Add selected members to raids (attended, 100%%)")
+    def add_to_raids_action(self, request, queryset):
+        ids = ",".join(str(pk) for pk in queryset.values_list("pk", flat=True))
+        url = reverse("admin:guild_guildmember_add_to_raids")
+        return HttpResponseRedirect(f"{url}?ids={ids}")
+
+    def add_to_raids_view(self, request):
+        if not request.user.has_perm("guild.add_raidattendance"):
+            raise PermissionDenied
+
+        from .services.attendance import bulk_mark_attended
+
+        if request.method == "POST":
+            form = BulkRaidAttendanceForm(request.POST)
+            if form.is_valid():
+                result = bulk_mark_attended(
+                    form.cleaned_data["members"],
+                    form.cleaned_data["raids"],
+                    overwrite_existing=form.cleaned_data["overwrite_existing"],
+                    note=f"Added via admin bulk attendance by {request.user}",
+                )
+                self.message_user(
+                    request,
+                    (
+                        f"Attendance saved: {result['created']} created, "
+                        f"{result['updated']} updated, "
+                        f"{result['skipped']} skipped (already recorded)."
+                    ),
+                    messages.SUCCESS,
+                )
+                return HttpResponseRedirect(
+                    reverse("admin:guild_guildmember_changelist")
+                )
+        else:
+            ids = [
+                pk for pk in request.GET.get("ids", "").split(",")
+                if pk.strip().isdigit()
+            ]
+            form = BulkRaidAttendanceForm(
+                initial={"members": ids, "overwrite_existing": True}
+            )
+
+        context = {
+            **self.admin_site.each_context(request),
+            "opts": self.model._meta,
+            "title": "Add members to raids",
+            "form": form,
+            "media": self.media + form.media,
+        }
+        return render(
+            request,
+            "admin/guild/guildmember/add_to_raids.html",
+            context,
+        )
 
 
 # @admin.register(RaidEvent)
