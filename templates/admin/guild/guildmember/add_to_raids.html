@@ -10,6 +10,11 @@
 {% block extrastyle %}
   {{ block.super }}
   <link rel="stylesheet" href="{% static 'admin/css/forms.css' %}">
+  <style>
+    #id_mode { list-style: none; padding: 0; margin: 0; }
+    #id_mode li { margin-bottom: 4px; }
+    .submit-row input.remove-mode { background: var(--delete-button-bg, #ba2121); }
+  </style>
 {% endblock %}
 
 {% block breadcrumbs %}
@@ -24,16 +29,17 @@
 {% block content %}
 <div id="content-main">
   <p>
-    Pick one or more members and one or more raids. Every selected member
-    will be recorded as <strong>attended at 100%</strong> for every selected raid.
+    Choose <strong>Add</strong> or <strong>Remove</strong>, then pick one or more
+    members and one or more raids. The action is applied to every selected member
+    for every selected raid.
   </p>
 
-  <form method="post">
+  <form method="post" id="bulk-raid-form">
     {% csrf_token %}
     {% if form.non_field_errors %}{{ form.non_field_errors }}{% endif %}
     <fieldset class="module aligned">
       {% for field in form %}
-        <div class="form-row{% if field.errors %} errors{% endif %}">
+        <div class="form-row{% if field.errors %} errors{% endif %} field-{{ field.name }}">
           {{ field.errors }}
           <div>
             {% if field.field.widget.input_type == "checkbox" %}
@@ -51,9 +57,46 @@
     </fieldset>
 
     <div class="submit-row">
-      <input type="submit" class="default" value="Add attendance">
+      <input type="submit" class="default" id="bulk-raid-submit" value="Add attendance">
       <a href="{% url opts|admin_urlname:'changelist' %}" class="closelink">Cancel</a>
     </div>
   </form>
 </div>
+
+<script>
+  (function () {
+    const form = document.getElementById("bulk-raid-form");
+    const submit = document.getElementById("bulk-raid-submit");
+    const overwriteRow = form.querySelector(".field-overwrite_existing");
+
+    function mode() {
+      const checked = form.querySelector('input[name="mode"]:checked');
+      return checked ? checked.value : "add";
+    }
+
+    function update() {
+      const removing = mode() === "remove";
+      submit.value = removing ? "Remove attendance" : "Add attendance";
+      submit.classList.toggle("remove-mode", removing);
+      if (overwriteRow) overwriteRow.style.display = removing ? "none" : "";
+    }
+
+    form.querySelectorAll('input[name="mode"]').forEach(function (el) {
+      el.addEventListener("change", update);
+    });
+
+    form.addEventListener("submit", function (event) {
+      if (mode() !== "remove") return;
+      const members = document.querySelectorAll("#id_members_to option").length;
+      const raids = document.querySelectorAll("#id_raids_to option").length;
+      const ok = window.confirm(
+        "Delete attendance records for " + members + " member(s) across " +
+        raids + " raid(s)? This cannot be undone."
+      );
+      if (!ok) event.preventDefault();
+    });
+
+    update();
+  })();
+</script>
 {% endblock %}

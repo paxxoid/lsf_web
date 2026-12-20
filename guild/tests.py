@@ -50,7 +50,7 @@ from django.contrib.auth import get_user_model
 from django.urls import reverse
 
 from guild.models import GuildMember, RaidAttendance
-from guild.services.attendance import bulk_mark_attended
+from guild.services.attendance import bulk_mark_attended, bulk_remove_attendance
 
 
 def _raid(title, days_ago, hours=3):
@@ -136,11 +136,12 @@ class BulkAttendanceAdminTests(TestCase):
             reverse("admin:guild_guildmember_changelist"),
             {"action": "add_to_raids_action", "_selected_action": [self.alice.pk]},
         )
-        self.assertRedirects(response, f"{self.url}?ids={self.alice.pk}", fetch_redirect_response=False)
+        self.assertRedirects(response, f"{self.url}?ids={self.alice.pk}&mode=add", fetch_redirect_response=False)
 
     def test_post_creates_attendance(self):
         response = self.client.post(self.url, {
             "members": [self.alice.pk],
+            "mode": "add",
             "raids": [self.raid1.pk, self.raid2.pk],
             "overwrite_existing": "on",
         })
@@ -184,3 +185,45 @@ class HistoryVisibilityTests(TestCase):
 
         response = self.client.get(reverse("guild:attendance") + "?page=2")
         self.assertEqual(len(response.context["records"]), 12)
+
+
+class BulkRemoveAttendanceTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser("admin", "admin@example.com", "pw")
+        self.client.force_login(self.user)
+        self.url = reverse("admin:guild_guildmember_add_to_raids")
+        self.alice = GuildMember.objects.create(character_name="Alice", class_name="cleric")
+        self.bob = GuildMember.objects.create(character_name="Bob", class_name="warrior")
+        self.raid1 = _raid("Naggy", days_ago=3)
+        self.raid2 = _raid("Vox", days_ago=1)
+        bulk_mark_attended([self.alice, self.bob], [self.raid1, self.raid2])
+
+    def test_service_removes_only_selected_pairs_and_updates_last_raid(self):
+        deleted = bulk_remove_attendance([self.alice], [self.raid2])
+
+        self.assertEqual(deleted, 1)
+        self.assertEqual(RaidAttendance.objects.count(), 3)
+        self.assertFalse(RaidAttendance.objects.filter(member=self.alice, raid_event=self.raid2).exists())
+        self.alice.refresh_from_db()
+        self.assertEqual(self.alice.last_raid_attended, self.raid1.start_at)
+
+    def test_admin_post_remove(self):
+        response = self.client.post(self.url, {
+            "mode": "remove",
+            "members": [self.alice.pk, self.bob.pk],
+            "raids": [self.raid1.pk],
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(RaidAttendance.objects.filter(raid_event=self.raid1).exists())
+        self.assertEqual(RaidAttendance.objects.filter(raid_event=self.raid2).count(), 2)
+
+    def test_remove_action_preselects_remove_mode(self):
+        response = self.client.post(
+            reverse("admin:guild_guildmember_changelist"),
+            {"action": "remove_from_raids_action", "_selected_action": [self.alice.pk]},
+        )
+        self.assertRedirects(response, f"{self.url}?ids={self.alice.pk}&mode=remove", fetch_redirect_response=False)
+
+        response = self.client.get(f"{self.url}?ids={self.alice.pk}&mode=remove")
+        self.assertEqual(response.context["form"].initial["mode"], "remove")

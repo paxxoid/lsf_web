@@ -352,3 +352,32 @@ def bulk_mark_attended(members, raid_events, overwrite_existing=True, note=""):
         "updated": len(to_update),
         "skipped": skipped,
     }
+
+
+def bulk_remove_attendance(members, raid_events):
+    """
+    Delete the attendance records of every member in `members` for every
+    raid in `raid_events`. Returns the number of records deleted.
+    """
+    from django.db import transaction
+
+    from ..models import GuildMember
+
+    member_ids = [member.pk for member in members]
+    raid_ids = [raid.pk for raid in raid_events]
+
+    if not member_ids or not raid_ids:
+        return 0
+
+    with transaction.atomic():
+        deleted, _ = RaidAttendance.objects.filter(
+            member_id__in=member_ids,
+            raid_event_id__in=raid_ids,
+        ).delete()
+
+        # QuerySet.delete() skips RaidAttendance.delete(), so refresh the
+        # cached last_raid_attended here.
+        for member in GuildMember.objects.filter(pk__in=member_ids):
+            member.update_last_raid_attended()
+
+    return deleted

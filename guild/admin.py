@@ -117,18 +117,31 @@ class RaidChoiceField(forms.ModelMultipleChoiceField):
 
 
 class BulkRaidAttendanceForm(forms.Form):
+    MODE_ADD = "add"
+    MODE_REMOVE = "remove"
+
+    mode = forms.ChoiceField(
+        label="Action",
+        choices=[
+            (MODE_ADD, "Add attendance (attended, 100%)"),
+            (MODE_REMOVE, "Remove attendance (delete records)"),
+        ],
+        initial=MODE_ADD,
+        widget=forms.RadioSelect,
+    )
     members = forms.ModelMultipleChoiceField(
         queryset=GuildMember.objects.all(),
         widget=FilteredSelectMultiple("members", is_stacked=False),
-        help_text="Characters to mark as attended.",
+        help_text="Characters to add to, or remove from, the selected raids.",
     )
     raids = RaidChoiceField(
         queryset=RaidEvent.objects.order_by("-start_at"),
         widget=FilteredSelectMultiple("raids", is_stacked=False),
         help_text=(
-            "Each selected member is recorded as attended at 100% "
-            "(arrived at raid start, left at raid end) for every "
-            "selected raid."
+            "Add: each selected member is recorded as attended at 100% "
+            "(arrived at raid start, left at raid end) for every selected "
+            "raid. Remove: each selected member's attendance record for "
+            "every selected raid is deleted."
         ),
     )
     overwrite_existing = forms.BooleanField(
@@ -136,8 +149,8 @@ class BulkRaidAttendanceForm(forms.Form):
         initial=True,
         label="Overwrite existing attendance",
         help_text=(
-            "If a member already has a record for a selected raid, set it "
-            "to attended at 100%. Untick to leave existing records alone."
+            "Add only. If a member already has a record for a selected raid, "
+            "set it to attended at 100%. Untick to leave existing records alone."
         ),
     )
 
@@ -147,7 +160,7 @@ class GuildMemberAdmin(admin.ModelAdmin):
     list_display = ("character_name", "class_name", "level", "rank", "character_type", "active")
     list_filter = ("active", "rank", "class_name", "character_type", "raider")
     search_fields = ("character_name", "race", "bio")
-    actions = ("add_to_raids_action",)
+    actions = ("add_to_raids_action", "remove_from_raids_action")
 
     def get_urls(self):
         custom = [
@@ -159,36 +172,68 @@ class GuildMemberAdmin(admin.ModelAdmin):
         ]
         return custom + super().get_urls()
 
-    @admin.action(description="Add selected members to raids (attended, 100%%)")
-    def add_to_raids_action(self, request, queryset):
+    def _raids_page_redirect(self, queryset, mode):
         ids = ",".join(str(pk) for pk in queryset.values_list("pk", flat=True))
         url = reverse("admin:guild_guildmember_add_to_raids")
-        return HttpResponseRedirect(f"{url}?ids={ids}")
+        return HttpResponseRedirect(f"{url}?ids={ids}&mode={mode}")
+
+    @admin.action(description="Add selected members to raids (attended, 100%%)")
+    def add_to_raids_action(self, request, queryset):
+        return self._raids_page_redirect(queryset, BulkRaidAttendanceForm.MODE_ADD)
+
+    @admin.action(description="Remove selected members from raids")
+    def remove_from_raids_action(self, request, queryset):
+        return self._raids_page_redirect(queryset, BulkRaidAttendanceForm.MODE_REMOVE)
 
     def add_to_raids_view(self, request):
-        if not request.user.has_perm("guild.add_raidattendance"):
+        user = request.user
+        can_add = user.has_perm("guild.add_raidattendance")
+        can_remove = user.has_perm("guild.delete_raidattendance")
+        if not (can_add or can_remove):
             raise PermissionDenied
 
-        from .services.attendance import bulk_mark_attended
+        from .services.attendance import (
+            bulk_mark_attended,
+            bulk_remove_attendance,
+        )
 
         if request.method == "POST":
             form = BulkRaidAttendanceForm(request.POST)
             if form.is_valid():
-                result = bulk_mark_attended(
-                    form.cleaned_data["members"],
-                    form.cleaned_data["raids"],
-                    overwrite_existing=form.cleaned_data["overwrite_existing"],
-                    note=f"Added via admin bulk attendance by {request.user}",
-                )
-                self.message_user(
-                    request,
-                    (
-                        f"Attendance saved: {result['created']} created, "
-                        f"{result['updated']} updated, "
-                        f"{result['skipped']} skipped (already recorded)."
-                    ),
-                    messages.SUCCESS,
-                )
+                members = form.cleaned_data["members"]
+                raids = form.cleaned_data["raids"]
+
+                if form.cleaned_data["mode"] == BulkRaidAttendanceForm.MODE_REMOVE:
+                    if not can_remove:
+                        raise PermissionDenied
+                    deleted = bulk_remove_attendance(members, raids)
+                    self.message_user(
+                        request,
+                        (
+                            f"Attendance removed: {deleted} record(s) deleted "
+                            f"for {len(members)} member(s) across "
+                            f"{len(raids)} raid(s)."
+                        ),
+                        messages.SUCCESS,
+                    )
+                else:
+                    if not can_add:
+                        raise PermissionDenied
+                    result = bulk_mark_attended(
+                        members,
+                        raids,
+                        overwrite_existing=form.cleaned_data["overwrite_existing"],
+                        note=f"Added via admin bulk attendance by {user}",
+                    )
+                    self.message_user(
+                        request,
+                        (
+                            f"Attendance saved: {result['created']} created, "
+                            f"{result['updated']} updated, "
+                            f"{result['skipped']} skipped (already recorded)."
+                        ),
+                        messages.SUCCESS,
+                    )
                 return HttpResponseRedirect(
                     reverse("admin:guild_guildmember_changelist")
                 )
@@ -197,14 +242,17 @@ class GuildMemberAdmin(admin.ModelAdmin):
                 pk for pk in request.GET.get("ids", "").split(",")
                 if pk.strip().isdigit()
             ]
+            mode = request.GET.get("mode")
+            if mode not in (BulkRaidAttendanceForm.MODE_ADD, BulkRaidAttendanceForm.MODE_REMOVE):
+                mode = BulkRaidAttendanceForm.MODE_ADD
             form = BulkRaidAttendanceForm(
-                initial={"members": ids, "overwrite_existing": True}
+                initial={"members": ids, "mode": mode, "overwrite_existing": True}
             )
 
         context = {
             **self.admin_site.each_context(request),
             "opts": self.model._meta,
-            "title": "Add members to raids",
+            "title": "Add / remove members from raids",
             "form": form,
             "media": self.media + form.media,
         }
